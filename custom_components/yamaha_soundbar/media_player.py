@@ -34,6 +34,7 @@ import chardet
 
 from homeassistant.util import Throttle
 from homeassistant.util.dt import utcnow
+from homeassistant.config_entries import SOURCE_IMPORT
 from homeassistant.helpers.aiohttp_client import (
     async_get_clientsession,
     async_create_clientsession,
@@ -224,7 +225,7 @@ SOURCES_LOCALF = ['11', '16', '20', '21', '52', '60']
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
         vol.Required(CONF_HOST): cv.string,
-        vol.Required(CONF_NAME): cv.string,
+        vol.Optional(CONF_NAME): cv.string,
         vol.Optional(CONF_ICECAST_METADATA, default=DEFAULT_ICECAST_UPDATE): vol.In(['Off', 'StationName', 'StationNameSongTitle']),
         vol.Optional(CONF_MULTIROOM_WIFIDIRECT, default=DEFAULT_MULTIROOM_WIFIDIRECT): cv.boolean,
         vol.Optional(CONF_LEDOFF, default=DEFAULT_LEDOFF): cv.boolean,
@@ -238,92 +239,80 @@ PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     }
 )
 
-class YamahaData:
-    """Storage class for platform global data."""
-    def __init__(self):
-        """Initialize the data."""
-        self.entities = []
 
-async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
-    """Set up the YamahaDevice platform."""
+class YamahaDeviceConnectionError(Exception):
+    """Raised when a host does not return a valid Yamaha status response."""
 
-    if DOMAIN not in hass.data:
-        hass.data[DOMAIN] = YamahaData()
 
-    name = config.get(CONF_NAME)
-    host = config.get(CONF_HOST)
-    sources = config.get(CONF_SOURCES)
-    common_sources = config.get(CONF_COMMONSOURCES)
-    icecast_metadata = config.get(CONF_ICECAST_METADATA)
-    multiroom_wifidirect = config.get(CONF_MULTIROOM_WIFIDIRECT)
-    led_off = config.get(CONF_LEDOFF)
-    volume_step = config.get(CONF_VOLUME_STEP)
-    announce_volume_increase = config.get(CONF_ANNOUNCE_VOLUME_INCREASE)
-    lastfm_api_key = config.get(CONF_LASTFM_API_KEY)
-    uuid = config.get(CONF_UUID)
-
-    state = STATE_IDLE
-    loop = asyncio.get_event_loop()
-    initurl = "https://{0}/httpapi.asp?command=getStatusEx".format(host)
-    dirname = os.path.dirname(__file__)
-    certpath = os.path.join(dirname, CONF_CERT_FILENAME)
-    ssl_ctx = await loop.run_in_executor(None, ssl.create_default_context, ssl.Purpose.SERVER_AUTH)
-    await loop.run_in_executor(None, ssl_ctx.load_cert_chain, certpath)
-    ssl_ctx.check_hostname = False
-    ssl_ctx.verify_mode = ssl.CERT_NONE
-    conn = aiohttp.TCPConnector(ssl_context=ssl_ctx)
+async def async_get_device_info(host):
+    """Get device identity from the Yamaha status API."""
+    url = "https://{0}/httpapi.asp?command=getStatusEx".format(host)
+    certpath = os.path.join(os.path.dirname(__file__), CONF_CERT_FILENAME)
 
     try:
-        websession = aiohttp.ClientSession(connector=conn)
-        response = await websession.get(initurl)
-
-        if response.status == HTTPStatus.OK:
-            data = await response.json(content_type=None)
-            _LOGGER.debug("HOST: %s DATA response: %s", host, data)
-
-            try:
-                uuid = data['uuid']
-            except KeyError:
-                pass
-
-            if name == None:
-                try:
-                    name = data['DeviceName']
-                except KeyError:
-                    pass
-
-        else:
-            _LOGGER.warning(
-                "Get Status UUID failed, response code: %s Full message: %s",
-                response.status,
-                response,
-            )
-            state = STATE_UNAVAILABLE
-
-    except (asyncio.TimeoutError, aiohttp.ClientError) as error:
-        _LOGGER.warning(
-            "Failed communicating with YamahaDevice (start) '%s': uuid: %s %s", host, uuid, type(error)
+        loop = asyncio.get_running_loop()
+        ssl_ctx = await loop.run_in_executor(
+            None, ssl.create_default_context, ssl.Purpose.SERVER_AUTH
         )
-        state = STATE_UNAVAILABLE
+        await loop.run_in_executor(None, ssl_ctx.load_cert_chain, certpath)
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+        connector = aiohttp.TCPConnector(ssl_context=ssl_ctx)
+        async with aiohttp.ClientSession(connector=connector) as websession:
+            async with async_timeout.timeout(10):
+                async with websession.get(url) as response:
+                    if response.status != HTTPStatus.OK:
+                        raise YamahaDeviceConnectionError(
+                            "Unexpected status code: {0}".format(response.status)
+                        )
+                    data = await response.json(content_type=None)
+    except YamahaDeviceConnectionError:
+        raise
+    except (asyncio.TimeoutError, aiohttp.ClientError, OSError, ValueError) as error:
+        raise YamahaDeviceConnectionError from error
 
-    finally:
-        await websession.close()
+    if not isinstance(data, dict):
+        raise YamahaDeviceConnectionError("Invalid status response")
+    return data
 
-    yamaha = YamahaDevice(name,
-                            host,
-                            sources,
-                            common_sources,
-                            icecast_metadata,
-                            multiroom_wifidirect,
-                            led_off,
-                            volume_step,
-                            announce_volume_increase,
-                            lastfm_api_key,
-                            uuid,
-                            state,
-                            hass)
 
+async def async_setup_entry(hass, config_entry, async_add_entities):
+    """Set up a Yamaha soundbar from a config entry."""
+    data = dict(config_entry.data)
+    data.update(config_entry.options)
+    host = config_entry.data[CONF_HOST]
+    name = config_entry.data.get(CONF_NAME) or config_entry.title or 'Yamaha Soundbar'
+    uuid = config_entry.data.get(CONF_UUID) or ''
+    entity_unique_id = config_entry.unique_id or uuid or host
+
+    yamaha = YamahaDevice(
+        name,
+        host,
+        data.get(CONF_SOURCES),
+        data.get(CONF_COMMONSOURCES),
+        data.get(CONF_ICECAST_METADATA, DEFAULT_ICECAST_UPDATE),
+        data.get(CONF_MULTIROOM_WIFIDIRECT, DEFAULT_MULTIROOM_WIFIDIRECT),
+        data.get(CONF_LEDOFF, DEFAULT_LEDOFF),
+        data.get(CONF_VOLUME_STEP, DEFAULT_VOLUME_STEP),
+        data.get(CONF_ANNOUNCE_VOLUME_INCREASE, DEFAULT_ANNOUNCE_VOLUME_INCREASE),
+        data.get(CONF_LASTFM_API_KEY),
+        uuid,
+        STATE_IDLE,
+        hass,
+        entity_unique_id,
+    )
     async_add_entities([yamaha])
+
+
+async def async_setup_platform(hass, config, async_add_entities, discovery_info=None):
+    """Import legacy YAML configuration into a config entry."""
+    hass.async_create_task(
+        hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": SOURCE_IMPORT},
+            data=dict(config),
+        )
+    )
 
 class YamahaDevice(MediaPlayerEntity):
     """YamahaDevice Player Object."""
@@ -341,9 +330,11 @@ class YamahaDevice(MediaPlayerEntity):
                  lastfm_api_key,
                  uuid,
                  state,
-                 hass):
+                 hass,
+                 entity_unique_id=None):
         """Initialize the media player."""
         self._uuid = uuid
+        self._entity_unique_id = entity_unique_id or uuid
         self._fw_ver = '1.0.0'
         self._mcu_ver = ''
         requester = AiohttpRequester(UPNP_TIMEOUT)
@@ -439,11 +430,22 @@ class YamahaDevice(MediaPlayerEntity):
         self._snap_playhead_position = 0
 
         # Listen for Music Assistant bus events
-        hass.bus.async_listen("mass_event", self.handle_event)
+        self._unsub_mass_event = hass.bus.async_listen(
+            "mass_event", self.handle_event
+        )
 
     async def async_added_to_hass(self):
         """Record entity."""
-        self.hass.data[DOMAIN].entities.append(self)
+        if self not in self.hass.data[DOMAIN].entities:
+            self.hass.data[DOMAIN].entities.append(self)
+        await super().async_added_to_hass()
+
+    async def async_will_remove_from_hass(self):
+        """Remove entity from shared data when its config entry unloads."""
+        self._unsub_mass_event()
+        if self in self.hass.data[DOMAIN].entities:
+            self.hass.data[DOMAIN].entities.remove(self)
+        await super().async_will_remove_from_hass()
 
     def handle_event(self, event):
         """Retrieve events from Music Assistant through the event bus."""
@@ -707,6 +709,9 @@ class YamahaDevice(MediaPlayerEntity):
             #_LOGGER.debug("04 Update VOL, Shuffle, Repeat, STATE %s, %s", self.entity_id, self._name)
             self._volume = self._player_statdata['vol']
             self._muted = bool(int(self._player_statdata['mute']))
+            if isinstance(self._sound_statdata, dict) and 'mute' in self._sound_statdata:
+                # The network player's mute doesn't silence the TV/HDMI/optical inputs; the soundbar's own mute does
+                self._muted = bool(_as_bool_or_raw(self._sound_statdata['mute']))
             self._sound_mode = SOUND_MODES.get(self._player_statdata['eq'])
 
             self._shuffle = {
@@ -1282,8 +1287,8 @@ class YamahaDevice(MediaPlayerEntity):
     @property
     def unique_id(self):
         """Return the unique id."""
-        if self._uuid != '':
-            return "yamaha_media_" + self._uuid
+        if self._entity_unique_id:
+            return "yamaha_media_" + self._entity_unique_id
 
     @property
     def fw_ver(self):
@@ -1745,6 +1750,12 @@ class YamahaDevice(MediaPlayerEntity):
 
     async def async_mute_volume(self, mute):
         """Mute (true) or unmute (false) media player."""
+        if isinstance(self._sound_statdata, dict) and 'mute' in self._sound_statdata:
+            # Use the soundbar's own mute, which silences every input (not just network playback)
+            await self.async_set_sound({"mute": bool(mute)})
+            self._muted = bool(_as_bool_or_raw(self._sound_statdata.get('mute', mute)))
+            return
+
         value = await self.async_call_yamaha_httpapi("setPlayerCmd:mute:{0}".format(str(int(mute))), None)
 
         if value == "OK":
@@ -2780,12 +2791,16 @@ class YamahaDevice(MediaPlayerEntity):
         if media_metadata is None:
             return
 
+        try:
+            xml_tree = ET.fromstring(media_metadata)
+        except (ET.ParseError, TypeError):
+            _LOGGER.debug("Invalid UPnP media metadata for %s", self.entity_id)
+            return
+
         self._media_title = None
         self._media_album = None
         self._media_artist = None
         self._media_image_url = None
-
-        xml_tree = ET.fromstring(media_metadata)
 
         xml_path = "{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}item/"
         title_xml_path = "{http://purl.org/dc/elements/1.1/}title"
@@ -2795,7 +2810,7 @@ class YamahaDevice(MediaPlayerEntity):
         radiosub_xml_path = "{http://purl.org/dc/elements/1.1/}subtitle"
 
         if radio:
-            title = xml_tree.find("{0}{1}".format(xml_path, radiosub_xml_path)).text
+            title = xml_tree.findtext("{0}{1}".format(xml_path, radiosub_xml_path)) or ""
             if title.find(' - ') != -1:
                 titles = title.split(' - ')
                 self._media_artist = string.capwords(titles[0].strip())
@@ -2803,13 +2818,13 @@ class YamahaDevice(MediaPlayerEntity):
             else:
                 self._media_title = string.capwords(title.strip())
         else:
-            self._media_title = xml_tree.find("{0}{1}".format(xml_path, title_xml_path)).text
-            self._media_artist = xml_tree.find("{0}{1}".format(xml_path, artist_xml_path)).text
-            self._media_album = xml_tree.find("{0}{1}".format(xml_path, album_xml_path)).text
+            self._media_title = xml_tree.findtext("{0}{1}".format(xml_path, title_xml_path)) or None
+            self._media_artist = xml_tree.findtext("{0}{1}".format(xml_path, artist_xml_path)) or None
+            self._media_album = xml_tree.findtext("{0}{1}".format(xml_path, album_xml_path)) or None
 
-        self._media_image_url = xml_tree.find("{0}{1}".format(xml_path, image_xml_path)).text
+        self._media_image_url = xml_tree.findtext("{0}{1}".format(xml_path, image_xml_path)) or None
 
-        if not validators.url(self._media_image_url):
+        if self._media_image_url and not validators.url(self._media_image_url):
             self._media_image_url = None
 
     async def async_tracklist_via_upnp(self, media):
@@ -2840,14 +2855,18 @@ class YamahaDevice(MediaPlayerEntity):
         if media_metadata is None:
             return
 
-        xml_tree = ET.fromstring(media_metadata)
+        try:
+            xml_tree = ET.fromstring(media_metadata)
+        except (ET.ParseError, TypeError):
+            _LOGGER.debug("Invalid UPnP queue metadata for %s", self.entity_id)
+            return
 
         trackq = []
         for playlist in xml_tree:
             for tracks in playlist:
                 for track in tracks:
                     if track.tag == 'URL':
-                        if rootdir in track.text:
+                        if track.text and rootdir in track.text:
                             tracku = track.text.replace(rootdir, '')
                             trackq.append(tracku)
 
@@ -2881,7 +2900,11 @@ class YamahaDevice(MediaPlayerEntity):
             _LOGGER.debug("GetKeyMapping UPNP error: %s", self.entity_id)
             return
 
-        xml_tree = ET.fromstring(preset_map)
+        try:
+            xml_tree = ET.fromstring(preset_map)
+        except (ET.ParseError, TypeError):
+            _LOGGER.debug("Invalid UPnP preset map for %s", self.entity_id)
+            return
 
         if xml_tree.find('Key'+presetnum) is None:
             _LOGGER.error("Preset Map error: %s num: %s. Please create a Spotify preset first with the mobile app for this player. Tree: %s", self.entity_id, presetnum, preset_map)

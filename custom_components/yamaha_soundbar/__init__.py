@@ -12,6 +12,16 @@ from homeassistant.helpers import config_validation as cv
 
 DOMAIN = 'yamaha_soundbar'
 
+
+class YamahaData:
+    """Data shared by configured Yamaha soundbars."""
+
+    def __init__(self):
+        """Initialize shared integration data."""
+        self.entities = []
+        self.update_unsubscribers = {}
+
+
 SERVICE_JOIN = 'join'
 SERVICE_UNJOIN = 'unjoin'
 SERVICE_PRESET = 'preset'
@@ -68,12 +78,12 @@ SNAP_SERVICE_SCHEMA = vol.Schema({
 })
 
 PLYTRK_SERVICE_SCHEMA = vol.Schema({
-    vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+    vol.Required(ATTR_ENTITY_ID): cv.comp_entity_ids,
     vol.Required(ATTR_TRACK): cv.template
 })
 
 SOUND_SERVICE_SCHEMA = vol.Schema({
-    vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+    vol.Required(ATTR_ENTITY_ID): cv.comp_entity_ids,
     vol.Optional(ATTR_SOUND): cv.string,
     vol.Optional(ATTR_SUB): int,
     vol.Optional(ATTR_SURROUND): cv.boolean,
@@ -87,6 +97,7 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup(hass, config):
     """Handle service configuration."""
+    hass.data.setdefault(DOMAIN, YamahaData())
 
     async def async_service_handle(service):
         """Handle services."""
@@ -94,6 +105,10 @@ async def async_setup(hass, config):
         _LOGGER.debug("Service_handle from id: %s", service.data.get(ATTR_ENTITY_ID))
         entity_ids = service.data.get(ATTR_ENTITY_ID)
         entities = hass.data[DOMAIN].entities
+
+        # An explicitly empty grouping target must not mean every device.
+        if service.service in (SERVICE_JOIN, SERVICE_UNJOIN) and entity_ids == []:
+            return
 
         if entity_ids:
             if entity_ids == 'all':
@@ -109,7 +124,8 @@ async def async_setup(hass, config):
                 _LOGGER.debug("**JOIN** set clients %s for master %s",
                               [e.entity_id for e in client_entities],
                               master[0].entity_id)
-                await master[0].async_join(client_entities)
+                if client_entities:
+                    await master[0].async_join(client_entities)
 
         elif service.service == SERVICE_UNJOIN:
             _LOGGER.debug("**UNJOIN** entities: %s", entities)
@@ -190,3 +206,36 @@ async def async_setup(hass, config):
         DOMAIN, SERVICE_SOUND, async_service_handle, schema=SOUND_SERVICE_SCHEMA)
 
     return True
+
+
+async def async_setup_entry(hass, entry):
+    """Set up a configured Yamaha soundbar."""
+    hass.data.setdefault(DOMAIN, YamahaData())
+    if hasattr(hass.config_entries, 'async_forward_entry_setups'):
+        await hass.config_entries.async_forward_entry_setups(entry, ['media_player'])
+    else:
+        # Before 2022.8, awaiting a platform forward could deadlock.
+        hass.config_entries.async_setup_platforms(entry, ['media_player'])
+    hass.data[DOMAIN].update_unsubscribers[entry.entry_id] = entry.add_update_listener(
+        async_reload_entry
+    )
+    return True
+
+
+async def async_unload_entry(hass, entry):
+    """Unload a configured Yamaha soundbar."""
+    unload_ok = await hass.config_entries.async_unload_platforms(
+        entry, ['media_player']
+    )
+    if unload_ok:
+        unsubscribe = hass.data[DOMAIN].update_unsubscribers.pop(
+            entry.entry_id, None
+        )
+        if unsubscribe is not None:
+            unsubscribe()
+    return unload_ok
+
+
+async def async_reload_entry(hass, entry):
+    """Reload a soundbar after its options change."""
+    await hass.config_entries.async_reload(entry.entry_id)
